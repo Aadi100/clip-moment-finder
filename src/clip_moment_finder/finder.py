@@ -9,9 +9,12 @@ llm shape: llm(prompt, *, system=None, images=None, json=False, max_tokens=None,
 import bisect
 import json
 import re
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
+NL = chr(10)
 GAP = 0.7            # a pause this long between two segments is a clean place to cut
 SNAP = 4.0           # the most a start or end is moved to reach a clean place (seconds)
 SENTENCE_END = (".", "!", "?", "...", "…", '."', '!"', '?"')
@@ -113,7 +116,16 @@ class MomentFinder:
     """
 
     def __init__(self, llm: Optional[Callable] = None, window_seconds: int = 1200, overlap_seconds: int = 60,
-                 max_windows: int = 5, safe_only: bool = True):
+                 max_windows: int = 5, safe_only: bool = True, criteria: str = "", workers: int = 1, time_budget: float = 0,
+                 top_up: bool = True):
+        """criteria : your own words for what makes a good moment (replaces the built-in "Good / Bad" lines)
+        workers  : how many windows are sent to the AI at the same time (long videos are faster with 3)
+        time_budget : stop waiting for the AI after this many seconds and use what came back (0 = no limit)
+        top_up   : fill missing moments with rule-based ones (False: the result only holds moments the AI picked)"""
+        self.criteria = (criteria or "").strip()
+        self.workers = max(1, int(workers))
+        self.time_budget = float(time_budget or 0)
+        self.top_up = top_up
         self.llm = llm
         self.window_seconds = window_seconds
         self.overlap_seconds = overlap_seconds
@@ -124,7 +136,10 @@ class MomentFinder:
 
     # ------------------------------------------------------------------ public
     def find(self, transcript_segments, duration: float, count: int = 5, min_seconds: float = 20,
-             max_seconds: float = 60, peaks: Optional[Sequence] = None) -> List[Moment]:
+             max_seconds: float = 60, peaks: Optional[Sequence] = None, hints: Optional[Sequence] = None,
+             min_score: int = 0) -> List[Moment]:
+        """hints : [(second, "text")] notes shown to the AI, for example sound jumps your own code measured
+        min_score : AI moments below this score (0-100) are dropped"""
         self.used_ai, self.last_error = False, ""
         segs = _clean_segments(transcript_segments)
         if not segs or count <= 0 or max_seconds <= 0 or min_seconds > max_seconds:
@@ -139,9 +154,9 @@ class MomentFinder:
 
         ai: List[Moment] = []
         if self.llm is not None:
-            ai = self._ai_moments(ctx, peak_list)
+            ai = [m for m in self._ai_moments(ctx, peak_list, _clean_hints(hints)) if m.score >= min_score]
         picked = ctx.choose(ai, count)
-        if len(picked) < count:   # the AI gave too few good ones: top up with rule-based moments
+        if self.top_up and len(picked) < count:   # the AI gave too few good ones: top up with rule-based moments
             free = [c for c in _fallback_candidates(ctx, peak_list)
                     if all(min(c.end, k.end) - max(c.start, k.start) <= 0 for k in picked)]
             picked = picked + ctx.choose(free, count - len(picked))
@@ -170,39 +185,61 @@ class MomentFinder:
             wins = [wins[round(i * step)] for i in range(mw)]
         return wins
 
-    def _ai_moments(self, ctx: "_Context", peaks: List[Tuple[float, float]]) -> List[Moment]:
+    def _ai_moments(self, ctx: "_Context", peaks: List[Tuple[float, float]], hints: List[Tuple[float, str]]) -> List[Moment]:
         found: List[Moment] = []
         errors: List[str] = []
-        for a, b in self._windows(ctx):
+        wins = self._windows(ctx)
+
+        def one(win) -> Tuple[List[Moment], str]:
+            a, b = win
             lines = [f"[{_mmss(s['start'])}] {s['text']}" for s in ctx.segs if a <= s["start"] < b]
             if len(lines) < 3:
-                continue
+                return [], ""
             notes = [f"[{_mmss(t)}] loud moment" for t, st in peaks if a <= t < b and st >= 0.5][:25]
-            heard = ("The sound was measured. These places are loud (shout, laughter); a moment with one is "
-                     "often worth more:\n" + "\n".join(notes) + "\n\n") if notes else ""
+            notes += [f"[{_mmss(t)}] {d}" for t, d in hints if a <= t < b][:25]
+            heard = ("These places were noticed by measuring the sound or the video (a shout, laughter, a jump); a moment with one is "
+                     "often worth more:" + NL + NL.join(notes) + NL + NL) if notes else ""
+            liking = self.criteria or ("Good: a hook in the first 3 seconds, one clear idea, a payoff, a funny, surprising or emotional beat. "
+                                       "Bad: intros, waiting, menus, long explanations, ads.")
             prompt = (
                 f"Below is a timestamped transcript ([mm:ss] text) of part of a video. Choose up to 5 moments of "
                 f"{int(ctx.min_s)} to {int(ctx.max_s)} seconds with the best chance to work as a short clip. "
-                "Good: a hook in the first 3 seconds, one clear idea, a payoff, a funny, surprising or emotional beat. "
-                "Bad: intros, waiting, menus, long explanations, ads. "
+                + liking + " "
                 "Start where the setup begins (a full sentence, never mid-sentence) and end 1 to 3 seconds after the payoff. "
                 'Reply with JSON only: a list of {"start": "mm:ss copied from a bracket", "end": "mm:ss", '
-                '"score": 0-100 integer, "reason": "max 14 words", "safe": true/false}. '
-                "safe=false if the moment is sexual, hateful or graphically violent.\n\n"
-                + heard + "\n".join(lines)[:45000])
+                '"score": 0-100 integer, "hook": "max 8 words", "reason": "max 14 words", "safe": true/false}. '
+                "safe=false if the moment is sexual, hateful or graphically violent." + NL + NL
+                + heard + NL.join(lines)[:45000])
             try:
                 text = self.llm(prompt, system=SYSTEM, json=True, temperature=0.2)
             except Exception as e:  # any provider error: skip this window
-                errors.append(f"{type(e).__name__}: {str(e)[:80]}")
-                continue
+                return [], f"{type(e).__name__}: {str(e)[:80]}"
             items = parse_json_list(text)
             if not items:
-                errors.append("answer was not usable JSON")
-                continue
+                return [], "answer was not usable JSON"
+            out = []
             for d in items:
                 m = ctx.check(d, a, b, self.safe_only)
                 if m:
-                    found.append(m)
+                    out.append(m)
+            return out, ""
+
+        if self.workers <= 1 and not self.time_budget:
+            results = [one(w) for w in wins]
+        else:
+            ex = ThreadPoolExecutor(max_workers=self.workers)
+            futs = [ex.submit(one, w) for w in wins]
+            results = []
+            try:
+                for f in as_completed(futs, timeout=self.time_budget or None):
+                    results.append(f.result())
+            except Exception:                      # the time budget ran out: use what came back so far
+                errors.append("time budget reached")
+            ex.shutdown(wait=False, cancel_futures=True)
+        for got, err in results:
+            found += got
+            if err:
+                errors.append(err)
         if not found:
             self.last_error = "; ".join(errors[:3]) or "AI returned no valid moments"
         return found
@@ -283,7 +320,8 @@ class _Context:
         if span is None:
             return None
         reason = str(d.get("reason", "") or "").strip()[:140] or "Picked by the AI"
-        return Moment(span[0], span[1], score, reason, self.hook_of(*span), True)
+        hook = " ".join(str(d.get("hook", "") or "").split())[:80] or self.hook_of(*span)
+        return Moment(span[0], span[1], score, reason, hook, True)
 
     # --- choose: sorted by score, no overlaps, at most count
     def choose(self, moments: List[Moment], count: int) -> List[Moment]:
@@ -311,6 +349,18 @@ def _clean_peaks(peaks) -> List[Tuple[float, float]]:
             continue
         if t >= 0:
             out.append((t, max(0.0, min(1.0, s))))
+    return out
+
+
+def _clean_hints(hints) -> List[Tuple[float, str]]:
+    out = []
+    for h in hints or []:
+        try:
+            t, d = float(h[0]), " ".join(str(h[1]).split())[:120]
+        except (TypeError, ValueError, IndexError, KeyError):
+            continue
+        if t >= 0 and d:
+            out.append((t, d))
     return out
 
 

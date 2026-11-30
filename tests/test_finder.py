@@ -193,3 +193,53 @@ def test_peaks_from_audio_fails_soft(tmp_path):
     bad = tmp_path / "bad.wav"
     bad.write_bytes(b"not a wav")
     assert peaks_from_audio(str(bad)) == []
+
+
+# ---- options added for apps with their own rules
+def _long_segments(n=40):
+    return [{"start": i * 5.0, "end": i * 5.0 + 4.5, "text": "That was amazing! Really, I did not expect it."} for i in range(n)]
+
+
+def _ai_answer(*items):
+    return json.dumps(list(items))
+
+
+def test_criteria_hints_and_ai_hook_reach_the_prompt_and_result():
+    seen = []
+
+    def llm(prompt, **kw):
+        seen.append(prompt)
+        return _ai_answer({"start": "00:10", "end": "00:40", "score": 88, "hook": "He did WHAT", "reason": "big payoff", "safe": True})
+    f = MomentFinder(llm, criteria="Only pick clutch plays.", top_up=False)
+    out = f.find(_long_segments(), 200, count=2, min_seconds=15, max_seconds=58, hints=[(12, "sound jumps (laughter)")])
+    assert "Only pick clutch plays." in seen[0] and "sound jumps (laughter)" in seen[0] and "Good: a hook" not in seen[0]
+    assert len(out) == 1 and out[0].hook == "He did WHAT" and out[0].used_ai
+
+
+def test_min_score_drops_weak_ai_moments_and_top_up_can_be_switched_off():
+    llm = lambda p, **k: _ai_answer({"start": "00:10", "end": "00:40", "score": 40, "reason": "meh", "safe": True})
+    assert MomentFinder(llm, top_up=False).find(_long_segments(), 200, count=2, min_score=60) == []
+    assert len(MomentFinder(llm, top_up=True).find(_long_segments(), 200, count=2, min_score=60)) >= 1     # rule-based ones fill in
+
+
+def test_failing_ai_gives_nothing_when_top_up_is_off():
+    def llm(p, **k):
+        raise RuntimeError("down")
+    f = MomentFinder(llm, top_up=False)
+    assert f.find(_long_segments(), 200, count=2) == [] and "RuntimeError" in f.last_error
+
+
+def test_parallel_windows_and_time_budget():
+    import time
+    calls = []
+
+    def llm(p, **k):
+        calls.append(1)
+        time.sleep(0.05)
+        return _ai_answer({"start": "00:10", "end": "00:40", "score": 80, "reason": "ok", "safe": True})
+    segs = [{"start": i * 5.0, "end": i * 5.0 + 4.5, "text": "Wow what a moment, really."} for i in range(500)]     # 2500 s: 3 windows
+    out = MomentFinder(llm, workers=3, window_seconds=1000, top_up=False).find(segs, 2500, count=5)
+    assert len(calls) == 3 and out
+    slow = MomentFinder(lambda p, **k: time.sleep(2) or "[]", workers=2, time_budget=0.2, window_seconds=1000, top_up=False)
+    t0 = time.time()
+    assert slow.find(segs, 2500, count=3) == [] and time.time() - t0 < 1.5 and "time budget" in slow.last_error

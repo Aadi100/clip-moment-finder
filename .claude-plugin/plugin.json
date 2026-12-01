@@ -1,6 +1,6 @@
 {
   "name": "clip-moment-finder",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Find the best moments for short clips in a long video: AI picks, code validates and snaps to clean cuts, rule-based fallback.",
   "skills": "./skills",
   "agents": "./agents"
